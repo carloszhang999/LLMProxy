@@ -1,0 +1,977 @@
+openapi: 3.0.3
+info:
+  title: LLMProxy API
+  description: |
+    LLM API Gateway with load balancing, intelligent routing, rate limiting,
+    authentication pipeline, and API key management.
+
+    ## Authentication
+    - **Proxy endpoints**: Bearer token via `Authorization` header or custom header (e.g. `X-API-Key`)
+    - **Admin endpoints**: Static token via `X-Admin-Token` header
+
+    ## Rate Limiting
+    - Proxy: Global and per-key rate limits (configurable)
+    - Admin: 30 requests/minute per IP
+    - Rate limit headers: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`
+
+    ## Request Size Limits
+    - Proxy: 50MB default (configurable via `server.max_request_body`)
+    - Admin: 1MB maximum
+  version: 1.0.0
+  contact:
+    name: LLMProxy
+    url: https://github.com/llmproxy
+
+servers:
+  - url: http://localhost:8000
+    description: Local development
+
+tags:
+  - name: Health
+    description: Service health check
+  - name: Proxy
+    description: LLM API proxy endpoints (forwarded to backends)
+  - name: Admin - Keys
+    description: API key management (requires admin token)
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      description: Returns OK if the service is running
+      operationId: healthCheck
+      tags: [Health]
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: OK
+
+  /v1/models:
+    get:
+      summary: List available models
+      description: Aggregates model lists from all healthy backends
+      operationId: listModels
+      tags: [Proxy]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: List of available models
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelsResponse"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "503":
+          description: No healthy backend available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+
+  /v1/chat/completions:
+    post:
+      summary: Chat completion
+      description: |
+        Proxies chat completion requests to backends. Supports streaming (SSE)
+        when `stream: true` is set in the request body.
+      operationId: chatCompletion
+      tags: [Proxy]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                model:
+                  type: string
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-Sent Events stream of completion chunks
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "403":
+          description: API key is disabled, expired, or quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "413":
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                description: Seconds until retry
+            X-RateLimit-Limit:
+              schema:
+                type: integer
+                description: Maximum requests per second
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+                description: Remaining requests in current window
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "502":
+          description: Backend error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "503":
+          description: No healthy backend or auth service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+
+  /v1/embeddings:
+    post:
+      summary: Create embeddings
+      description: Proxies embedding requests to backends
+      operationId: createEmbeddings
+      tags: [Proxy]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbeddingRequest"
+      responses:
+        "200":
+          description: Embedding response
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "403":
+          description: API key is disabled, expired, or quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Limit:
+              schema:
+                type: integer
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "502":
+          description: Backend error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+        "503":
+          description: No healthy backend
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyErrorResponse"
+
+  /admin/keys/create:
+    post:
+      summary: Create an API key
+      description: Creates a new API key with the specified properties
+      operationId: createKey
+      tags: [Admin - Keys]
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateKeyRequest"
+      responses:
+        "200":
+          description: Key created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminKeyResponse"
+        "400":
+          description: Invalid request body or missing required fields
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "401":
+          description: Missing X-Admin-Token header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "403":
+          description: Invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "409":
+          description: Key already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "429":
+          description: Admin rate limit exceeded (30 req/min per IP)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+
+  /admin/keys/update:
+    post:
+      summary: Update an API key
+      description: |
+        Updates specified fields of an existing API key. Only fields that are
+        explicitly provided will be updated; omitted fields remain unchanged.
+        To clear `starts_at` or `expires_at`, pass an empty string.
+      operationId: updateKey
+      tags: [Admin - Keys]
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateKeyRequest"
+      responses:
+        "200":
+          description: Key updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminKeyResponse"
+        "400":
+          description: Invalid request body or format error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "401":
+          description: Missing X-Admin-Token header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "403":
+          description: Invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "429":
+          description: Admin rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+
+  /admin/keys/delete:
+    post:
+      summary: Delete an API key
+      description: Permanently deletes an API key
+      operationId: deleteKey
+      tags: [Admin - Keys]
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteKeyRequest"
+      responses:
+        "200":
+          description: Key deleted successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminMessageResponse"
+        "400":
+          description: Invalid request body or missing key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "401":
+          description: Missing X-Admin-Token header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "403":
+          description: Invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "429":
+          description: Admin rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+
+  /admin/keys/get:
+    post:
+      summary: Get an API key
+      description: Retrieves details of a specific API key
+      operationId: getKey
+      tags: [Admin - Keys]
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GetKeyRequest"
+      responses:
+        "200":
+          description: Key details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminKeyResponse"
+        "400":
+          description: Invalid request body or missing key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "401":
+          description: Missing X-Admin-Token header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "403":
+          description: Invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "429":
+          description: Admin rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+
+  /admin/keys/list:
+    post:
+      summary: List API keys
+      description: |
+        Returns a paginated list of API keys. By default, keys are masked
+        (only first 4 characters shown). Use `show_full_key: true` to see
+        the full key value.
+      operationId: listKeys
+      tags: [Admin - Keys]
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ListKeysRequest"
+      responses:
+        "200":
+          description: Key list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminListResponse"
+        "400":
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "401":
+          description: Missing X-Admin-Token header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "403":
+          description: Invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "429":
+          description: Admin rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+
+  /admin/keys/sync:
+    post:
+      summary: Sync API keys
+      description: |
+        Synchronizes API keys in bulk. Two modes are supported:
+        - **full**: Replaces all existing keys with the provided list
+        - **incremental**: Upserts the provided keys (existing keys are updated, new keys are inserted)
+      operationId: syncKeys
+      tags: [Admin - Keys]
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncKeysRequest"
+      responses:
+        "200":
+          description: Sync completed successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminMessageResponse"
+        "400":
+          description: Invalid request body or format error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "401":
+          description: Missing X-Admin-Token header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "403":
+          description: Invalid admin token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "429":
+          description: Admin rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminErrorResponse"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: API key prefixed with "Bearer" (e.g. `Bearer sk-xxxx`)
+    adminToken:
+      type: apiKey
+      in: header
+      name: X-Admin-Token
+      description: Admin authentication token
+
+  schemas:
+    # ─── Proxy Schemas ───────────────────────────────────────────
+
+    ModelsResponse:
+      type: object
+      required: [object, data]
+      properties:
+        object:
+          type: string
+          example: list
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelItem"
+
+    ModelItem:
+      type: object
+      properties:
+        id:
+          type: string
+          example: qwen3.5-9b
+        object:
+          type: string
+          example: model
+
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          description: Model ID to use for completion
+          example: qwen3.5-9b
+        messages:
+          type: array
+          description: List of messages in the conversation
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        stream:
+          type: boolean
+          description: Enable streaming (SSE) response
+          default: false
+        temperature:
+          type: number
+          description: Sampling temperature (0-2)
+        max_tokens:
+          type: integer
+          description: Maximum tokens to generate
+
+    ChatMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant]
+          description: Message role
+        content:
+          type: string
+          description: Message content
+
+    ChatCompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Unique completion ID
+        object:
+          type: string
+          example: chat.completion
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: "#/components/schemas/ChatMessage"
+              finish_reason:
+                type: string
+        usage:
+          $ref: "#/components/schemas/Usage"
+
+    Usage:
+      type: object
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    EmbeddingRequest:
+      type: object
+      required: [model, input]
+      properties:
+        model:
+          type: string
+          description: Embedding model ID
+          example: bge-m3-189
+        input:
+          oneOf:
+            - type: string
+              description: Single text input
+            - type: array
+              items:
+                type: string
+              description: Batch text inputs
+
+    ProxyErrorResponse:
+      type: object
+      description: Standard error response for proxy endpoints
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Machine-readable error code
+              enum:
+                - MISSING_API_KEY
+                - NOT_FOUND
+                - DISABLED
+                - EXPIRED
+                - QUOTA_EXCEEDED
+                - SERVICE_UNAVAILABLE
+                - RATE_LIMIT_EXCEEDED
+                - CONCURRENT_LIMIT_EXCEEDED
+                - REQUEST_TOO_LARGE
+                - METHOD_NOT_ALLOWED
+                - BAD_REQUEST
+                - BACKEND_ERROR
+                - NO_HEALTHY_BACKEND
+                - AUTH_ERROR
+            message:
+              type: string
+              description: Human-readable error message
+
+    # ─── Admin Schemas ───────────────────────────────────────────
+
+    APIKey:
+      type: object
+      description: API key entity
+      properties:
+        key:
+          type: string
+          description: |
+            API key value. Masked by default in list responses (e.g. `sk-1****`).
+            Full value only returned when `show_full_key` is true or in create/get responses.
+        name:
+          type: string
+          description: Optional display name
+        user_id:
+          type: string
+          description: Optional user identifier
+        status:
+          type: integer
+          description: Key status
+          enum: [0, 1, 2, 3]
+          x-enum-descriptions:
+            - Active
+            - Disabled
+            - QuotaExceeded
+            - Expired
+        starts_at:
+          type: string
+          format: date-time
+          description: Optional activation time (RFC3339)
+        expires_at:
+          type: string
+          format: date-time
+          description: Optional expiration time (RFC3339)
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update timestamp
+
+    CreateKeyRequest:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: API key value (must be unique)
+        name:
+          type: string
+          description: Optional display name
+        user_id:
+          type: string
+          description: Optional user identifier
+        status:
+          type: integer
+          description: Key status
+          enum: [0, 1, 2, 3]
+          default: 0
+        starts_at:
+          type: string
+          format: date-time
+          description: Activation time (RFC3339 format)
+        expires_at:
+          type: string
+          format: date-time
+          description: Expiration time (RFC3339 format)
+
+    UpdateKeyRequest:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: API key to update
+        name:
+          type: string
+          description: |
+            New display name. Only updated if explicitly provided.
+            Omit to keep current value.
+        user_id:
+          type: string
+          description: |
+            New user identifier. Only updated if explicitly provided.
+        status:
+          type: integer
+          description: |
+            New status (0=Active, 1=Disabled, 2=QuotaExceeded, 3=Expired).
+            Only updated if explicitly provided.
+          enum: [0, 1, 2, 3]
+        starts_at:
+          type: string
+          format: date-time
+          description: |
+            New activation time (RFC3339). Pass empty string to clear.
+            Only updated if explicitly provided.
+        expires_at:
+          type: string
+          format: date-time
+          description: |
+            New expiration time (RFC3339). Pass empty string to clear.
+            Only updated if explicitly provided.
+
+    DeleteKeyRequest:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: API key to delete
+
+    GetKeyRequest:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: API key to retrieve
+
+    ListKeysRequest:
+      type: object
+      properties:
+        offset:
+          type: integer
+          description: Pagination offset
+          default: 0
+          minimum: 0
+        limit:
+          type: integer
+          description: Page size
+          default: 20
+          minimum: 1
+          maximum: 100
+        show_full_key:
+          type: boolean
+          description: |
+            If true, returns the full key value instead of a masked version.
+            Default is false (keys are masked like `sk-1****`).
+          default: false
+
+    SyncKeysRequest:
+      type: object
+      required: [keys]
+      properties:
+        mode:
+          type: string
+          description: Sync mode
+          enum: [full, incremental]
+          default: full
+        keys:
+          type: array
+          description: List of keys to sync
+          items:
+            $ref: "#/components/schemas/SyncKeyItem"
+
+    SyncKeyItem:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: API key value
+        name:
+          type: string
+          description: Optional display name
+        user_id:
+          type: string
+          description: Optional user identifier
+        status:
+          type: integer
+          description: Key status
+          enum: [0, 1, 2, 3]
+          default: 0
+        starts_at:
+          type: string
+          format: date-time
+          description: Activation time (RFC3339)
+        expires_at:
+          type: string
+          format: date-time
+          description: Expiration time (RFC3339)
+
+    AdminKeyResponse:
+      type: object
+      description: Admin response containing a single key
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+          example: "查询成功"
+        data:
+          $ref: "#/components/schemas/APIKey"
+
+    AdminListResponse:
+      type: object
+      description: Admin response containing a paginated key list
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+          example: "查询成功"
+        data:
+          type: object
+          properties:
+            keys:
+              type: array
+              items:
+                $ref: "#/components/schemas/APIKey"
+            total:
+              type: integer
+              description: Total number of keys (for pagination)
+
+    AdminMessageResponse:
+      type: object
+      description: Admin response with a message only (no data)
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+          example: "删除成功"
+
+    AdminErrorResponse:
+      type: object
+      description: Admin error response
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Machine-readable error code
+              enum:
+                - Unauthorized
+                - Forbidden
+                - Bad Request
+                - Not Found
+                - Conflict
+                - Too Many Requests
+                - Internal Server Error
+            message:
+              type: string
+              description: Human-readable error message
